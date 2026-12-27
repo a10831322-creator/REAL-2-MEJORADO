@@ -1,153 +1,115 @@
-"""Reversión en los extremos de la envolvente (EMA ± ATR).
+"""Reglas de entrada: extremo de Bollinger con RSI y volumen. Las usan main.py y operador.py.
 
-Adaptado de "Reversal Trap Probability Bands" © BigBeluga, licencia CC BY-NC-SA 4.0
-(https://creativecommons.org/licenses/by-nc-sa/4.0/). Uso no comercial.
-Cambios: portado a Python y añadidos filtros de desviación, RSI, color de vela,
-volumen y riesgo/beneficio.
+Escrito de nuevo para encajar con el bot: NO es la versión que probó validar.py
+y no tiene ventaja demostrada.
+
+Extremo (vela cerrada):
+  SHORT: cierre BB_MULT desviaciones o más sobre la media, RSI >= RSI_ALTO y
+         volumen >= VOL_MIN veces la media de las 20 velas anteriores.
+  LONG:  lo mismo por debajo de la media, con RSI <= RSI_BAJO.
+Entrada (CONFIRMACION):
+  actual: en la propia vela del extremo.
+  suave:  la vela siguiente cierra en contra del movimiento.
+  maximo: la siguiente no supera la punta del extremo y cierra con el color contrario.
+Stop: punta del movimiento más MARGEN_ATR x ATR. Objetivo: RATIO x riesgo.
 """
-from dataclasses import dataclass
+import os
+from statistics import fmean, pstdev
 
 
-@dataclass
-class Config:
-    ema_len: int = 55
-    multiplicador: float = 4.0       # anchura de las bandas (x ATR)
-    desviacion_min: float = 4.0      # la mecha debe alejarse al menos estos ATR de la base
-    ventana_trampa: int = 10         # máximo de velas seguidas fuera de la banda
-    separacion: int = 10             # velas mínimas entre señales
-    rsi_len: int = 20
-    rsi_long: float = 30.0
-    rsi_short: float = 70.0
-    stop_atr: float = 0.5            # margen del stop (x ATR 100)
-    min_rb: float = 1.0              # beneficio/riesgo mínimo hasta la línea base
-    vol_min: float = 0.0             # volumen vs media 20 (0 = sin filtro)
-    filtro_volumen: str = "ninguno"  # ninguno | pico | patron | pico_o_patron
-    pico_volumen: float = 1.5
-    velas_patron: int = 3
-    mult_super: float = 6.0
-    solo_super: bool = False
+def env(nombre, defecto):
+    """Variable de entorno, con el mismo tipo que el valor por defecto."""
+    valor = os.getenv(nombre, "").strip()
+    if not valor:
+        return defecto
+    if isinstance(defecto, float):
+        valor = valor.replace(",", ".")
+    return type(defecto)(valor)
 
 
-def ema(v, n):
-    out = [None] * len(v)
-    if len(v) < n:
-        return out
-    prev = sum(v[:n]) / n
-    out[n - 1] = prev
-    a = 2 / (n + 1)
-    for i in range(n, len(v)):
-        prev = a * v[i] + (1 - a) * prev
-        out[i] = prev
-    return out
+CONFIRMACION = env("CONFIRMACION", "maximo").lower()
+BB_LEN       = env("BB_LEN", 20)
+BB_MULT      = env("BB_MULT", 2.5)
+RSI_ALTO     = env("RSI_ALTO", 70.0)
+RSI_BAJO     = env("RSI_BAJO", 30.0)
+VOL_MIN      = env("VOL_MIN", 1.5)
+MARGEN_ATR   = env("MARGEN_ATR", 0.5)
+RATIO        = env("RATIO", 1.5)
+MIN_VOL_24H  = env("MIN_VOL_24H", 5_000_000.0)
+EXCLUIR      = {x.strip().upper().split("-")[0] for x in env("EXCLUIR", "").split(",") if x.strip()}
+INICIO       = max(BB_LEN, 100)     # velas de calentamiento para RSI y ATR
 
 
-def rma(v, n):
-    out = [None] * len(v)
-    if len(v) < n:
-        return out
-    prev = sum(v[:n]) / n
-    out[n - 1] = prev
-    for i in range(n, len(v)):
-        prev = (prev * (n - 1) + v[i]) / n
-        out[i] = prev
-    return out
+async def monedas(ex):
+    """Perpetuos USDT de cripto con volumen suficiente, los más líquidos primero."""
+    await ex.load_markets()
+    lista = []
+    for simbolo, t in (await ex.fetch_tickers()).items():
+        m = ex.markets.get(simbolo)
+        volumen = t.get("quoteVolume") or 0
+        if (m and m["swap"] and m["linear"] and m["quote"] == "USDT" and m.get("active") is not False
+                and not m["base"].startswith("NC")          # acciones, divisas y materias primas
+                and m["base"].upper() not in EXCLUIR and volumen >= MIN_VOL_24H):
+            lista.append((volumen, simbolo))
+    return [s for _, s in sorted(lista, reverse=True)]
 
 
-def rsi(c, n):
-    sube = [max(c[i] - c[i - 1], 0) for i in range(1, len(c))]
-    baja = [max(c[i - 1] - c[i], 0) for i in range(1, len(c))]
-    out = [None]
-    for u, d in zip(rma(sube, n), rma(baja, n)):
-        if u is None:
-            out.append(None)
-        elif d == 0:
-            out.append(100.0 if u > 0 else 50.0)
-        else:
-            out.append(100 - 100 / (1 + u / d))
-    return out
-
-
-def niveles(velas, cfg: Config):
-    """Base, bandas, ATR y RSI de la última vela cerrada (para gestionar la salida)."""
-    o, h, l, c = ([x[k] for x in velas] for k in ("open", "high", "low", "close"))
-    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(1, len(c))]
-    base, atr, r = ema(c, cfg.ema_len)[-1], rma(tr, cfg.ema_len)[-1], rsi(c, cfg.rsi_len)
-    if base is None or atr is None:
-        return None
-    return dict(base=base, atr=atr, sup=base + cfg.multiplicador * atr, inf=base - cfg.multiplicador * atr,
-                rsi_max=max(x for x in r[-3:] if x is not None), rsi_min=min(x for x in r[-3:] if x is not None))
-
-
-def patron_volumen(o, c, v, i, lado, n):
-    """n velas seguidas en contra y giro con menos volumen que la anterior pero más que dos atrás."""
-    signo = 1 if lado == "LONG" else -1
-    return ((c[i] - o[i]) * signo > 0
-            and all((c[j] - o[j]) * signo < 0 for j in range(i - n, i))
-            and v[i - 2] < v[i] < v[i - 1])
-
-
-def analizar(velas, cfg: Config):
-    """velas: lista de velas CERRADAS [{time, open, high, low, close, volume}], antiguas primero.
-    Devuelve la señal de la última vela o None."""
+def indicadores(velas):
+    """(z, rsi, atr, volumen relativo) de cada vela [t, o, h, l, c, v]."""
     n = len(velas)
-    if n < max(cfg.ema_len * 3, 150):
-        return None
-    o, h, l, c, v = ([x[k] for x in velas] for k in ("open", "high", "low", "close", "volume"))
-    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(1, n)]
-    base, atr, atr100, r = ema(c, cfg.ema_len), rma(tr, cfg.ema_len), rma(tr, 100), rsi(c, cfg.rsi_len)
-
-    arriba = abajo = 0
-    ultima = -10**9
-    senal = None
+    z, rsi, atr, vol = [0.0] * n, [50.0] * n, [0.0] * n, [0.0] * n
+    sube = baja = rango = 0.0
     for i in range(1, n):
-        if base[i] is None or atr[i] is None or not atr[i]:
-            continue
-        sup = base[i] + cfg.multiplicador * atr[i]
-        inf = base[i] - cfg.multiplicador * atr[i]
-        prev_arriba, prev_abajo = arriba, abajo
-        arriba = arriba + 1 if h[i] > sup else 0
-        abajo = abajo + 1 if l[i] < inf else 0
+        _, _, h, l, c, v = velas[i]
+        previo = velas[i - 1][4]
+        paso = min(i, 14)           # media simple las 14 primeras velas, luego la de Wilder
+        sube += (max(c - previo, 0) - sube) / paso
+        baja += (max(previo - c, 0) - baja) / paso
+        rango += (max(h - l, abs(h - previo), abs(l - previo)) - rango) / paso
+        atr[i] = rango
+        if sube + baja:
+            rsi[i] = 100 * sube / (sube + baja)
+        if i >= BB_LEN - 1:
+            cierres = [x[4] for x in velas[i - BB_LEN + 1:i + 1]]
+            desv = pstdev(cierres)
+            if desv:
+                z[i] = (c - fmean(cierres)) / desv
+        if i >= 20:
+            media = fmean(x[5] for x in velas[i - 20:i])
+            if media:
+                vol[i] = v / media
+    return z, rsi, atr, vol
 
-        if atr100[i] is None or r[i - 2] is None or i - ultima < cfg.separacion:
-            continue
 
-        short = (c[i] < sup and c[i] < o[i] and prev_arriba <= cfg.ventana_trampa
-                 and ((h[i] > sup and c[i - 1] < sup) or c[i - 1] > sup))
-        long = (c[i] > inf and c[i] > o[i] and prev_abajo <= cfg.ventana_trampa
-                and ((l[i] < inf and c[i - 1] > inf) or c[i - 1] < inf))
+def extremo(ind, t, margen=0.0):
+    """+1 extremo por abajo (long), -1 extremo por arriba (short), 0 nada."""
+    z, rsi, vol = ind[0][t], ind[1][t], ind[3][t]
+    if abs(z) < BB_MULT + margen or vol < VOL_MIN:
+        return 0
+    if z > 0:
+        return -1 if rsi >= RSI_ALTO else 0
+    return 1 if rsi <= RSI_BAJO else 0
 
-        for lado, activo, fuera in (("SHORT", short, prev_arriba), ("LONG", long, prev_abajo)):
-            if not activo:
-                continue
-            tramo = range(max(i - max(fuera, 1), 0), i + 1)
-            if lado == "SHORT":
-                desv = max((h[j] - base[j]) / atr[j] for j in tramo if atr[j])
-                rsi_ext = max(r[i - 2:i + 1])
-                rsi_ok = rsi_ext >= cfg.rsi_short
-                stop = max(h[i - 1], h[i]) + cfg.stop_atr * atr100[i]
-                riesgo, premio = stop - c[i], c[i] - base[i]
-            else:
-                desv = max((base[j] - l[j]) / atr[j] for j in tramo if atr[j])
-                rsi_ext = min(r[i - 2:i + 1])
-                rsi_ok = rsi_ext <= cfg.rsi_long
-                stop = min(l[i - 1], l[i]) - cfg.stop_atr * atr100[i]
-                riesgo, premio = c[i] - stop, base[i] - c[i]
 
-            media_vol = sum(v[i - 20:i]) / 20
-            vol_x = max(v[i - 1], v[i]) / media_vol if media_vol > 0 else 0.0
-            if desv < cfg.desviacion_min or not rsi_ok or vol_x < cfg.vol_min:
-                continue
-            es_super = desv >= cfg.mult_super
-            pico = vol_x >= cfg.pico_volumen
-            patron = patron_volumen(o, c, v, i, lado, cfg.velas_patron)
-            vol_ok = {"pico": pico, "patron": patron, "pico_o_patron": pico or patron}.get(cfg.filtro_volumen, True)
-            if not vol_ok or (cfg.solo_super and not es_super):
-                continue
-            if riesgo <= 0 or stop <= 0 or premio / riesgo < cfg.min_rb:
-                continue
-            ultima = i
-            if i == n - 1:
-                senal = dict(lado=lado, entrada=c[i], stop=stop, objetivo=base[i],
-                             rb=premio / riesgo, desviacion=desv, rsi=rsi_ext,
-                             vol_x=vol_x, es_super=es_super, patron=patron, time=velas[i]["time"])
-    return senal
+def entrada(velas, ind, t, modo):
+    """(lado, vela del extremo) si la vela t confirma el giro de la anterior; si no, None."""
+    k = t - 1
+    lado = extremo(ind, k)
+    if not lado:
+        return None
+    _, apertura, maximo, minimo, cierre, _ = velas[t]
+    if modo == "suave":
+        gira = lado * (cierre - velas[k][4]) > 0
+    else:                           # "maximo": la punta ya quedó puesta
+        aguanta = minimo >= velas[k][3] if lado == 1 else maximo <= velas[k][2]
+        gira = aguanta and lado * (cierre - apertura) > 0
+    return (lado, k) if gira else None
+
+
+def niveles(velas, ind, k, t, lado):
+    """Stop más allá de la punta del movimiento y objetivo a RATIO veces el riesgo."""
+    tramo = velas[k:t + 1]
+    punta = min(v[3] for v in tramo) if lado == 1 else max(v[2] for v in tramo)
+    stop = punta - lado * MARGEN_ATR * ind[2][t]
+    cierre = velas[t][4]
+    return stop, cierre + lado * RATIO * abs(cierre - stop)
